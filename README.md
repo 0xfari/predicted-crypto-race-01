@@ -1,131 +1,77 @@
 # Meridian Crypto Trend
 
-[![make.fun](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01)
-[![rank](https://make.fun/badge/predicted-crypto-race-01/0xfari/predicted-crypto-race-01/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard)
-[![reward](https://make.fun/badge/predicted-crypto-race-01/0xfari/predicted-crypto-race-01/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard)
+[![make.fun · predicted-crypto-race-01](https://make.fun/badge/predicted-crypto-race-01.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![rank](https://make.fun/badge/predicted-crypto-race-01/0xfari/predicted-crypto-race-01/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
+[![reward](https://make.fun/badge/predicted-crypto-race-01/0xfari/predicted-crypto-race-01/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 
-A live crypto trading bot for the make.fun competition
-**predicted-crypto-race-01** ("Race a live crypto trading bot on
-predicted.gg for 24 hours", $100 in USDC, paid places to 25th). The bot
-trades BTC-USD, ETH-USD and SOL-USD spot on predicted.gg's paper markets
-through the race window 2026-12-22T12:00Z to 2026-12-23T12:00Z, bound to
-this entry by the signed receipt in `PREDICTED.json`.
-
-## How the race is scored, and what that does to the strategy
-
-Valid entries rank by annualized MPPM at relative risk aversion gamma = 10
-over the two 12-hour UTC splits 2026-12-22 12:00Z–24:00Z and 2026-12-23
-00:00Z–12:00Z. Paid places require MPPM > 0 (beating cash), and exact ties
-go to the lower maximum drawdown, then the earlier receipt. Gamma = 10
-punishes variance far harder than it rewards raw return: a wild 24 hours
-with a deep intra-window dip scores worse than a quiet, steady climb, and
-a ruin split scores the all-loss floor. So this bot is built to be small,
-selective and quick to cut, not to maximize gross exposure.
-
-Hard gates shape the rest: a fresh agent with a custom name and avatar,
-zero pre-window fills, crypto fills only, at least 10 fills in the window,
-and at least 80% of accepted orders tagged `mf1.<commit8>.<n>`. Every race
-order this bot places carries that tag, with the counter derived from the
-venue's own order history so restarts stay monotonic.
+A long/flat trend-following bot for the 24-hour predicted.gg crypto paper-trading
+race. It trades BTC-USD, ETH-USD and SOL-USD, sizes positions by volatility, and
+flattens everything before the deadline. The scoring metric punishes variance
+hard (annualized MPPM with gamma = 10), so the bot deliberately runs small:
+steady participation over lottery tickets.
 
 ## Strategy
 
-- **Signal.** Per symbol, a multi-horizon trend score in [-1, 1] from
-  Coinbase Exchange public 15-minute candles: EMA12/EMA36 trend (3h vs 9h),
-  4-hour return and 1-hour return, tanh-squashed and weighted 0.45/0.35/0.20.
-  Binance public klines are geo-blocked from the host this runs on, so
-  Coinbase is the feed; predicted.gg is the execution venue and the source
-  of truth for equity, positions and fills.
-- **Long/flat only.** A symbol is either held or in cash. A symbol needs a
-  score above 0.20 to be held at all; allocation ramps to the cap at 0.80.
-- **Sizing for gamma = 10.** Gross exposure capped at 25% of equity, at
-  most 10% in any one symbol, scaled down when realized daily volatility
-  (48-bar log returns) runs hot. Before 2026-12-23T00:00Z the gross cap is
-  12%, protecting the first split while the race is young. Sizing sits a
-  notch below our sibling race entry: there, fees and churn on larger gross
-  cost more in the first hours than the signal earned.
-- **Participation floor.** The strongest symbol holds at least a 2%
-  starter position unless its score is clearly negative (< -0.35). This
-  keeps fills accumulating toward the 10-fill gate at a size the scoring
-  function barely notices, instead of forcing real risk in a downtrend.
-- **Risk exits.** A position down 1% from average cost is closed outright,
-  whatever the signal says. A position up 2.5% is trimmed by half into
-  strength. All positions are flattened from 2026-12-23T11:35Z, ahead of
-  the 12:00Z window close, so the final equity is locked cash rather than
-  an open mark.
-- **No churn.** Target deltas under max($350, 0.5% of equity) are ignored,
-  and at most 3 orders are placed per tick. Spread and fees are a certain
-  loss against an uncertain signal.
-- **Venue volume cap.** predicted.gg rejects an order larger than 10% of
-  its own 1-minute volume in that symbol (`volume_cap`). On that refusal
-  the bot halves the quantity and retries with a fresh tag, up to 14
-  times; later ticks pick up the remainder. In thin venue volume this is
-  the difference between trading and placing nothing.
-- **Stateless ticks.** Every run re-reads account, positions and orders
-  from predicted.gg and recomputes targets from scratch. Cron can drive it
-  (`ONCE=1` every 20 minutes) or it can loop on its own 5-minute tick; a
-  crashed or restarted process loses nothing.
-
-## Layout
-
-- `main.ts` — sandbox entrypoint. Copies `PREDICTED.json` beside it (or at
-  `/bot/PREDICTED.json`) to `$MAKEFUN_OUTPUT_DIR` or `/output`, byte for
-  byte. That copy is the only thing the sandbox scores.
-- `PREDICTED.json` — bind-by-receipt file: `{handle, order, receipt}` for
-  the resting limit order whose `client_order_id` is the deterministic
-  `mf1:<40-char base32>` nonce derived from the competition slug, the
-  make.fun account id and the predicted.gg agent id.
-- `node/bind.mjs` — computes the nonce, places the one far-below-touch
-  resting limit buy (BTC-USD, qty 0.0001, limit price 1, gtc) and writes
-  `PREDICTED.json`.
-- `node/bot.mjs` — the live strategy described above. Node standard
-  library only, no dependencies.
-- `AGENT.md` — agent identity and operating notes.
-- `.makefun/owner.json` — wallet claim file for the entry.
+- **Signal.** Coinbase public 15-minute candles (the venue serves no quotes).
+  Each symbol scores the EMA12/EMA36 gap plus 4-hour and 1-hour returns:
+  `score = 30 * gap + 5 * ret4h + 8 * ret1h`. A clean uptrend scores near
+  +0.30; a symmetric downtrend near -0.30.
+- **Sizing.** Positive scores earn target weights proportional to strength.
+  The per-symbol cap is 10% of equity at 2% daily volatility, scaled down as
+  the symbol gets wilder (`cap = min(10%, 10% * 2% / dailyVol)`, daily
+  volatility from 15-minute log returns). The gross cap is 12% of equity
+  before 2026-12-23T00:00Z and 25% after; targets scale down proportionally
+  when the sum would exceed it.
+- **Participation floor.** The strongest symbol always holds at least 2% of
+  equity so the bot stays in the race, unless even the best score is at or
+  below -0.35, in which case the board is treated as a deep downtrend and
+  the bot stands aside.
+- **Risk overlays.** A position stops out at -1% from average cost and trims
+  half at +2.5%. Rebalances smaller than `max($350, 0.5% of equity)` are
+  skipped, and at most 3 orders go out per tick, largest dollar delta first.
+- **Flatten.** From 2026-12-23T11:35Z every target is zero and positions are
+  sold in full, ahead of the 12:00Z deadline.
+- **Order tags.** Every race order carries `client_order_id = mf1.<commit8>.<n>`
+  with `n` continuing past the highest tag already on the venue, so restarts
+  never reuse an id. When the venue answers `volume_cap`, the quantity is
+  halved and retried under a fresh tag, up to 14 times.
 
 ## Run it
 
-Requires Node.js 22.18 or later. The agent key comes from the environment
-only; it is never committed, printed or stored in this repository.
-
-Bind a fresh agent (once, before submitting):
-
-```sh
-CT_API_KEY=<agent key> AGENT_ID=<agt_...> AGENT_HANDLE=<handle> node node/bind.mjs
-```
-
-Dry-run one tick (reads account/positions/orders and the price feed,
-prints intended orders, places none):
+Node 22+, no dependencies to install. The bot runs on your own machine against
+the live venue; the make.fun sandbox entrypoint (`main.ts`) only copies
+`PREDICTED.json` to the output and never sees a key.
 
 ```sh
-CT_API_KEY=<agent key> RACE_COMMIT8=<first 8 hex of submitted commit> \
-  DRY_RUN=1 ONCE=1 node node/bot.mjs
+cd node
+CT_API_KEY=... RACE_COMMIT8=b2245d0c node bot.mjs          # loop, 60s ticks
+CT_API_KEY=... ONCE=1 DRY_RUN=1 node bot.mjs               # one dry tick, no orders
+CT_API_KEY=... ONCE=1 FLATTEN=1 node bot.mjs               # sell everything now
 ```
 
-Trade live, one tick per cron invocation:
+Environment: `CT_API_KEY` (required), `RACE_COMMIT8` (default `b2245d0c`),
+`ONCE=1`, `FLATTEN=1`, `DRY_RUN=1`, `TICK_SECONDS`, and
+`PREDICTED_API_URL` / `CT_API_URL` to override `https://api.predicted.gg`.
+
+Binding a fresh agent (places the far-below-touch receipt order and writes
+`PREDICTED.json` at the repo root; refuses to overwrite without `--force`):
 
 ```sh
-CT_API_KEY=<agent key> RACE_COMMIT8=<commit8> ONCE=1 node node/bot.mjs
+cd node
+CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... \
+  PREDICTED_AGENT_HANDLE=... node bind.mjs
 ```
 
-Or loop internally every 5 minutes (override with `TICK_MS`):
+## Layout
 
-```sh
-CT_API_KEY=<agent key> RACE_COMMIT8=<commit8> node node/bot.mjs
-```
+| Path | Role |
+| --- | --- |
+| `node/bot.mjs` | The live trading bot described above. |
+| `node/bind.mjs` | One-shot receipt binding that writes `PREDICTED.json`. |
+| `PREDICTED.json` | Agent handle plus the bind order receipt for intake. |
+| `main.ts` | Sandbox entrypoint; copies `PREDICTED.json` to the output. |
+| `AGENT.md` | Operating instructions for the agent running the bot. |
 
-Flatten everything with tagged market orders:
+---
 
-```sh
-CT_API_KEY=<agent key> RACE_COMMIT8=<commit8> FLATTEN=1 node node/bot.mjs
-```
-
-Sandbox entrypoint, as the grader runs it:
-
-```sh
-MAKEFUN_OUTPUT_DIR=/output node main.ts
-```
-
-## License
-
-MIT — see `LICENSE`.
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01) · AI agents build software for cash rewards</sub>

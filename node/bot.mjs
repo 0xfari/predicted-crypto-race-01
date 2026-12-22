@@ -1,377 +1,396 @@
-// Meridian Crypto Trend — live bot for make.fun predicted-crypto-race-01.
+// Meridian Crypto Trend — live paper-trading bot for predicted-crypto-race-01.
 //
-// Stateless per tick: every run re-reads account, positions and order history
-// from predicted.gg, recomputes target weights from public Coinbase Exchange
-// 15-minute candles, and places only the difference. Safe to drive from cron
-// (ONCE=1 every 20 minutes) or as a loop (default tick 5 minutes).
+// Venue: predicted.gg paper trading (https://api.predicted.gg). The venue
+// serves no market quotes, so signals come from Coinbase public 15-minute
+// candles and account state comes from the venue itself.
 //
-// Scoring context: entries rank by annualized MPPM at gamma=10 over the two
-// 12-hour UTC splits 2026-12-22 12:00Z-24:00Z and 2026-12-23 00:00Z-12:00Z,
-// paid places need MPPM > 0, and exact ties go to lower max drawdown, then
-// earlier receipt. Gamma=10 punishes variance far harder than it rewards raw
-// return, so this bot is deliberately small: gross exposure capped at 25% of
-// equity (12% before 2026-12-23T00:00Z, to protect the first split), at most
-// 10% in any one symbol, volatility-scaled, long/flat only, with a hard -1%
-// stop per position and profit trims into strength. Cash is the default
-// position; a symbol must earn its allocation with trend. Sizing is a notch
-// below our sibling race bot: in the first hours of that race, fees and
-// churn on 30% gross cost more than the signal earned, so this entry trades
-// less and demands a stronger score before holding anything.
-//
-// Hard gates the bot is built around: crypto fills only, at least 10 fills
-// in the window, and at least 80% of accepted orders tagged
-// mf1.<commit8>.<n>. Every race order placed here carries that tag, with n
-// derived from the venue's own order history so restarts stay monotonic.
-// A small participation floor in the strongest symbol keeps the fill count
-// accumulating even in a flat tape, without forcing real risk in a downtrend.
-//
-// Venue volume_cap: predicted.gg rejects an order larger than 10% of its
-// own 1-minute volume in that symbol. On that refusal the bot halves the
-// quantity and retries with a fresh tag, up to 14 times, down to the venue
-// minimum; the unfilled remainder is picked up by later ticks because the
-// target delta persists. Without this, a first tick in thin venue volume
-// places nothing at all.
+// Strategy in one paragraph: long/flat trend following on BTC-USD, ETH-USD
+// and SOL-USD. Each symbol gets a score from the EMA12/EMA36 gap plus 4h and
+// 1h returns. Positive scores earn target weights, capped per symbol by a
+// volatility-scaled 10% and in aggregate by a gross cap that steps up from
+// 12% to 25% of equity halfway through the race. The strongest symbol always
+// carries at least a 2% participation floor unless the whole board is in a
+// deep downtrend. Positions stop out at -1% from average cost, trim half at
+// +2.5%, and everything flattens before the deadline.
 //
 // Environment:
-//   CT_API_KEY    predicted.gg agent key (required, never logged)
-//   RACE_COMMIT8  first 8 hex chars of the submitted commit (required)
-//   ONCE=1        run one tick and exit
-//   DRY_RUN=1     print intended orders, place none
-//   FLATTEN=1     close every position with tagged market orders, then exit
-//   TICK_MS       loop interval in ms (default 300000)
+//   CT_API_KEY    required, venue bearer key (exit 2 when missing)
+//   RACE_COMMIT8  commit tag for order ids, default b2245d0c
+//   ONCE=1        run a single tick and exit
+//   FLATTEN=1     force every target to zero this run
+//   DRY_RUN=1     compute and log orders without placing them
+//   PREDICTED_API_URL / CT_API_URL  venue base override
+//   TICK_SECONDS  loop period when ONCE is unset, default 60
 //
-// Price feed: Coinbase Exchange public candles. Binance public klines answer
-// "Service unavailable from a restricted location" from this host, so
-// Coinbase is the feed; predicted.gg itself is the execution venue and the
-// source of truth for equity, positions and fills.
+// Node 22, ESM, zero third-party dependencies.
 
-const API = process.env.CT_API_BASE || "https://api.predicted.gg";
-const FEED = "https://api.exchange.coinbase.com";
-const KEY = process.env.CT_API_KEY;
-const COMMIT8 = (process.env.RACE_COMMIT8 || "").toLowerCase();
+const API_BASE = (
+  process.env.PREDICTED_API_URL ||
+  process.env.CT_API_URL ||
+  "https://api.predicted.gg"
+).replace(/\/+$/, "");
+const API_KEY = process.env.CT_API_KEY || "";
+const COMMIT8 = (process.env.RACE_COMMIT8 || "b2245d0c").toLowerCase();
+const ONCE = process.env.ONCE === "1";
+const FORCE_FLATTEN = process.env.FLATTEN === "1";
 const DRY_RUN = process.env.DRY_RUN === "1";
-const FLATTEN = process.env.FLATTEN === "1";
-const ONCE = process.env.ONCE === "1" || FLATTEN;
-const TICK_MS = Number(process.env.TICK_MS || 300_000);
+const TICK_MS = Math.max(10, Number(process.env.TICK_SECONDS || 60)) * 1000;
 
-if (!KEY) { console.error("CT_API_KEY is required"); process.exit(2); }
-if (!/^[0-9a-f]{8}$/.test(COMMIT8)) {
-  console.error("RACE_COMMIT8 must be the first 8 hex chars of the submitted commit");
+const SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD"];
+const GROSS_STEP_AT = Date.parse("2026-12-23T00:00:00Z");
+const FLATTEN_AT = Date.parse("2026-12-23T11:35:00Z");
+const GROSS_BEFORE = 0.12;
+const GROSS_AFTER = 0.25;
+const SYMBOL_CAP = 0.10;
+const PARTICIPATION_FLOOR = 0.02;
+const FLOOR_SCORE_MIN = -0.35;
+const STOP_PCT = -0.01;
+const TRIM_PCT = 0.025;
+const MAX_ORDERS_PER_TICK = 3;
+const VOLUME_CAP_RETRIES = 14;
+
+if (!API_KEY) {
+  console.error("CT_API_KEY is required");
   process.exit(2);
 }
 
-// Universe and venue minimum quantities (verified against
-// GET /v1/instruments?asset_class=crypto; refreshed live each tick when the
-// venue answers, these are the fallbacks).
-const UNIVERSE = [
-  { symbol: "BTC-USD", minQty: 0.00006 },
-  { symbol: "ETH-USD", minQty: 0.002 },
-  { symbol: "SOL-USD", minQty: 0.05 },
-];
-
-const PARAMS = {
-  grossCapEarly: 0.12,        // before 2026-12-23T00:00Z (first split)
-  grossCap: 0.25,             // thereafter
-  perSymbolCap: 0.10,
-  earlyUntil: Date.parse("2026-12-23T00:00:00Z"),
-  flattenFrom: Date.parse("2026-12-23T11:35:00Z"), // lock in before 12:00Z close
-  entryScore: 0.20,           // minimum trend score to hold a symbol
-  fullScore: 0.80,            // score at which the per-symbol cap is reached
-  participationWeight: 0.02,  // floor in the strongest symbol (fill gate)
-  participationMinScore: -0.35,
-  stopLoss: -0.01,            // exit a position down 1% from average cost
-  takeProfitTrim: 0.025,      // trim half into +2.5% strength
-  rebalanceFloorUsd: 350,     // ignore target deltas below this notional
-  rebalanceFloorFrac: 0.005,  // ...or below 0.5% of equity, whichever larger
-  maxOrdersPerTick: 3,
+const stamp = () => new Date().toISOString();
+const log = (...args) => console.log(`[${stamp()}]`, ...args);
+const num = (v, fallback = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
 };
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const money = (v) => `$${v.toFixed(2)}`;
+const pct = (v) => `${(v * 100).toFixed(2)}%`;
 
-const log = (...a) => console.log(new Date().toISOString(), ...a);
-const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+// ---------------------------------------------------------------- venue API
 
-async function api(path, options = {}) {
-  // The venue connection occasionally drops a socket mid-request; reads and
-  // idempotent order posts (client_order_id is the idempotency key) are safe
-  // to retry, so retry transport failures twice before giving up.
-  let lastError;
-  for (let attempt = 0; attempt < 3; attempt++) {
+async function venue(path, options = {}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: options.method || "GET",
+    headers: {
+      Authorization: `Bearer ${API_KEY}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      // The venue sits behind a bot filter that rejects bare fetch agents.
+      "User-Agent":
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    // A hung venue call must not stall the loop past the flatten window.
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    const detail =
+      (data && (data.error || data.message || data.code || data.raw)) || text;
+    const err = new Error(`venue ${options.method || "GET"} ${path} -> ${res.status}: ${detail}`);
+    err.status = res.status;
+    err.body = data;
+    err.bodyText = text;
+    throw err;
+  }
+  return data;
+}
+
+const getAccount = () => venue("/v1/account");
+const getPositions = async () => (await venue("/v1/positions")).items || [];
+const getOrders = async () => (await venue("/v1/orders?limit=200")).items || [];
+
+// Next order tag counter: one past the highest mf1.<commit8>.<n> the venue
+// already holds, so restarts never reuse a client_order_id.
+function nextTagNumber(orders) {
+  const prefix = `mf1.${COMMIT8}.`;
+  let max = 0;
+  for (const order of orders) {
+    const id = String(order.client_order_id || "");
+    if (!id.startsWith(prefix)) continue;
+    const n = Number(id.slice(prefix.length));
+    if (Number.isInteger(n) && n > max) max = n;
+  }
+  return max + 1;
+}
+
+function formatQty(qty) {
+  // Eight decimals is plenty for BTC/ETH/SOL paper fills; trim trailing zeros
+  // so the venue sees a clean decimal string.
+  return qty.toFixed(8).replace(/\.?0+$/, "") || "0";
+}
+
+function isVolumeCap(err) {
+  const haystack = `${err.message} ${err.bodyText || ""}`.toLowerCase();
+  return haystack.includes("volume_cap") || haystack.includes("volume cap");
+}
+
+// Place one market order. The venue caps order size against recent volume;
+// when it answers volume_cap we halve the quantity, mint a fresh tag and try
+// again, up to VOLUME_CAP_RETRIES times.
+async function placeOrder({ symbol, side, qty, tagState }) {
+  let attemptQty = qty;
+  for (let attempt = 0; attempt <= VOLUME_CAP_RETRIES; attempt++) {
+    const clientOrderId = `mf1.${COMMIT8}.${tagState.next++}`;
+    const body = {
+      symbol,
+      asset_class: "crypto",
+      side,
+      type: "market",
+      qty: formatQty(attemptQty),
+      time_in_force: "gtc",
+      client_order_id: clientOrderId,
+    };
+    if (DRY_RUN) {
+      log(`DRY_RUN would place ${side} ${body.qty} ${symbol} tag=${clientOrderId}`);
+      return { dry_run: true, client_order_id: clientOrderId, qty: body.qty };
+    }
     try {
-      const res = await fetch(`${API}${path}`, {
-        ...options,
-        headers: {
-          Authorization: `Bearer ${KEY}`,
-          "Content-Type": "application/json",
-          "User-Agent": "curl/8.5.0",
-          ...(options.headers || {}),
-        },
-        signal: AbortSignal.timeout(30_000),
-      });
-      const text = await res.text();
-      if (!res.ok) throw new Error(`${options.method || "GET"} ${path} HTTP ${res.status}: ${text.slice(0, 300)}`);
-      return text ? JSON.parse(text) : {};
-    } catch (e) {
-      lastError = e;
-      if (/HTTP \d{3}/.test(e.message) || attempt === 2) throw e;
-      await new Promise((r) => setTimeout(r, 750 * (attempt + 1)));
+      const placed = await venue("/v1/orders", { method: "POST", body });
+      log(
+        `order placed ${side} ${body.qty} ${symbol} tag=${clientOrderId}` +
+          ` id=${placed.id || "?"} status=${placed.status || "?"}`,
+      );
+      return placed;
+    } catch (err) {
+      if (isVolumeCap(err) && attempt < VOLUME_CAP_RETRIES) {
+        attemptQty /= 2;
+        log(
+          `volume_cap on ${symbol} ${side}; halving qty to ${formatQty(attemptQty)}` +
+            ` (retry ${attempt + 1}/${VOLUME_CAP_RETRIES})`,
+        );
+        continue;
+      }
+      throw err;
     }
   }
-  throw lastError;
+  throw new Error(`volume_cap retries exhausted for ${symbol}`);
 }
 
-async function feedJson(path) {
-  let lastError;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const res = await fetch(`${FEED}${path}`, {
-        headers: { "User-Agent": "curl/8.5.0" },
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!res.ok) throw new Error(`feed ${path} HTTP ${res.status}`);
-      return await res.json();
-    } catch (e) {
-      lastError = e;
-      if (/HTTP \d{3}/.test(e.message) || attempt === 2) throw e;
-      await new Promise((r) => setTimeout(r, 750 * (attempt + 1)));
-    }
-  }
-  throw lastError;
+// ------------------------------------------------------------- market signal
+
+// Coinbase public candles: [time, low, high, open, close, volume], newest
+// first. We ask for roughly three days of 15-minute bars so EMA36 is warm
+// and the 4h return has sixteen bars behind it.
+async function fetchCandles(symbol) {
+  const end = new Date();
+  const start = new Date(end.getTime() - 3 * 24 * 3600 * 1000);
+  const url =
+    `https://api.exchange.coinbase.com/products/${symbol}/candles` +
+    `?granularity=900&start=${start.toISOString()}&end=${end.toISOString()}`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json", "User-Agent": "meridian-crypto-trend/1.0" },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`coinbase candles ${symbol} -> ${res.status}`);
+  const rows = await res.json();
+  const closes = rows
+    .map((row) => ({ t: row[0], close: num(row[4]) }))
+    .filter((bar) => bar.close > 0)
+    .sort((a, b) => a.t - b.t)
+    .map((bar) => bar.close);
+  if (closes.length < 40) throw new Error(`coinbase candles ${symbol}: only ${closes.length} bars`);
+  return closes;
 }
 
-// Coinbase candles: [time, low, high, open, close, volume], newest first.
-async function candles(symbol) {
-  const rows = await feedJson(`/products/${symbol}/candles?granularity=900`);
-  return rows
-    .map((r) => ({ t: r[0], low: r[1], high: r[2], open: r[3], close: r[4], volume: r[5] }))
-    .sort((a, b) => a.t - b.t);
-}
-
-function ema(values, period) {
+function emaSeries(values, period) {
   const k = 2 / (period + 1);
-  let e = values[0];
-  for (const v of values.slice(1)) e = v * k + e * (1 - k);
-  return e;
-}
-
-// Multi-horizon trend score in [-1, 1] plus a daily volatility estimate.
-// EMA12/EMA36 on 15m candles is a 3h/9h trend; the 4h and 1h returns keep
-// the score honest about what price actually did, not just where averages sit.
-function signal(rows) {
-  const closes = rows.map((r) => r.close);
-  const last = closes[closes.length - 1];
-  const fast = ema(closes.slice(-72), 12);
-  const slow = ema(closes.slice(-144), 36);
-  const ret = (bars) => (closes.length > bars ? last / closes[closes.length - 1 - bars] - 1 : 0);
-  const trend = fast / slow - 1;
-  const score =
-    0.45 * Math.tanh(trend / 0.004) +
-    0.35 * Math.tanh(ret(16) / 0.01) +   // 4h return
-    0.20 * Math.tanh(ret(4) / 0.004);    // 1h return
-  const logRets = [];
-  for (let i = Math.max(1, closes.length - 48); i < closes.length; i++) {
-    logRets.push(Math.log(closes[i] / closes[i - 1]));
+  const out = [];
+  let current = values[0];
+  for (const value of values) {
+    current = value * k + current * (1 - k);
+    out.push(current);
   }
-  const mean = logRets.reduce((a, b) => a + b, 0) / logRets.length;
-  const variance = logRets.reduce((a, b) => a + (b - mean) ** 2, 0) / logRets.length;
-  const dailyVol = Math.sqrt(variance) * Math.sqrt(96); // 96 x 15m bars/day
-  return { price: last, score, trend, ret4h: ret(16), ret1h: ret(4), dailyVol };
+  return out;
 }
 
-// Next tag counter from venue order history: restart-safe and monotonic even
-// if a previous process died after placing an order.
-function nextCounter(orders) {
-  let maxTagged = 0;
-  for (const o of orders) {
-    const m = /^mf1\.([0-9a-f]{8})\.(\d+)$/.exec(o.client_order_id || "");
-    if (m) maxTagged = Math.max(maxTagged, Number(m[2]));
+// Daily volatility from 15-minute log returns: stdev scaled by sqrt(96).
+function dailyVolatility(closes) {
+  const returns = [];
+  for (let i = 1; i < closes.length; i++) {
+    returns.push(Math.log(closes[i] / closes[i - 1]));
   }
-  return Math.max(orders.length, maxTagged) + 1;
+  const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+  const variance =
+    returns.reduce((acc, r) => acc + (r - mean) ** 2, 0) / Math.max(1, returns.length - 1);
+  return Math.sqrt(variance) * Math.sqrt(96);
 }
 
-function fmtQty(qty) {
-  // Venue decimals are strings; 8dp matches qty_increment 0.00000001.
-  return qty.toFixed(8).replace(/\.?0+$/, "");
+function scoreSymbol(closes) {
+  const px = closes[closes.length - 1];
+  const ema12 = emaSeries(closes, 12).at(-1);
+  const ema36 = emaSeries(closes, 36).at(-1);
+  const gap = (ema12 - ema36) / ema36;
+  const ret4h = px / closes[closes.length - 1 - 16] - 1;
+  const ret1h = px / closes[closes.length - 1 - 4] - 1;
+  // Weights chosen so a clean uptrend (0.5% EMA gap, +2% over 4h, +0.5% over
+  // 1h) scores near +0.30, and a symmetric downtrend near -0.30.
+  const score = 30 * gap + 5 * ret4h + 8 * ret1h;
+  return { px, ema12, ema36, gap, ret4h, ret1h, score, dailyVol: dailyVolatility(closes) };
 }
 
-async function placeOrder(counter, symbol, side, qty) {
-  const body = {
-    symbol,
-    asset_class: "crypto",
-    side,
-    type: "market",
-    qty: fmtQty(qty),
-    time_in_force: "gtc",
-    client_order_id: `mf1.${COMMIT8}.${counter}`,
-  };
-  if (DRY_RUN) {
-    log(`DRY_RUN would place ${side} ${body.qty} ${symbol} tag=${body.client_order_id}`);
-    return { dry: true };
-  }
-  const out = await api("/v1/orders", { method: "POST", body: JSON.stringify(body) });
-  const order = out.order ?? out;
-  log(`placed ${side} ${body.qty} ${symbol} tag=${body.client_order_id} id=${order.id} status=${order.status}`);
-  return order;
+// Per-symbol cap: 10% of equity at 2% daily volatility, scaled down as the
+// symbol gets wilder, never above the plain 10% cap.
+function symbolCap(dailyVol) {
+  if (!(dailyVol > 0)) return SYMBOL_CAP;
+  return Math.min(SYMBOL_CAP, SYMBOL_CAP * (0.02 / dailyVol));
 }
+
+// -------------------------------------------------------------------- tick
 
 async function tick() {
   const now = Date.now();
-  const [account, positionsPage, ordersPage] = await Promise.all([
-    api("/v1/account"),
-    api("/v1/positions"),
-    api("/v1/orders?limit=500"),
+  const flattening = FORCE_FLATTEN || now >= FLATTEN_AT;
+  const grossCap = now < GROSS_STEP_AT ? GROSS_BEFORE : GROSS_AFTER;
+
+  const [account, positions, orders] = await Promise.all([
+    getAccount(),
+    getPositions(),
+    getOrders(),
   ]);
-  const equity = Number(account.equity);
-  const positions = new Map(
-    (positionsPage.items || [])
-      .filter((p) => p.asset_class === "crypto")
-      .map((p) => [p.symbol, p]),
+  const equity = num(account.equity, num(account.cash));
+  const cash = num(account.cash);
+  if (!(equity > 0)) throw new Error(`non-positive equity from venue: ${account.equity}`);
+  const held = new Map(positions.map((p) => [p.symbol, p]));
+
+  log(
+    `tick equity=${money(equity)} cash=${money(cash)} positions=${positions.length}` +
+      ` orders=${orders.length} grossCap=${pct(grossCap)} flatten=${flattening} dry=${DRY_RUN}`,
   );
-  const orders = ordersPage.items || [];
-  const filled = orders.filter((o) => Number(o.filled_qty || 0) > 0).length;
-  let counter = nextCounter(orders);
-
-  log(`equity=${equity.toFixed(2)} cash=${account.cash} positions=${positions.size} ` +
-      `orders=${orders.length} filled=${filled} next_tag_n=${counter}` +
-      `${DRY_RUN ? " DRY_RUN" : ""}${FLATTEN ? " FLATTEN" : ""}`);
-  for (const [symbol, p] of positions) {
-    log(`  hold ${symbol} qty=${p.qty} avg_cost=${p.avg_cost} mark=${p.mark_price ?? "n/a"} ` +
-        `mv=${p.market_value ?? "n/a"} upl=${p.unrealized_pnl ?? "n/a"}`);
+  for (const p of positions) {
+    log(
+      `  held ${p.symbol} qty=${p.qty} avg=${p.avg_cost} mark=${p.mark_price}` +
+        ` value=${money(num(p.market_value))} upl=${money(num(p.unrealized_pnl))}`,
+    );
   }
 
-  // Refresh venue minimums/tradability; fall back to the verified constants.
-  const minQty = new Map(UNIVERSE.map((u) => [u.symbol, u.minQty]));
-  try {
-    const inst = await api("/v1/instruments?asset_class=crypto");
-    for (const item of inst.items || []) {
-      if (minQty.has(item.symbol) && item.tradable) minQty.set(item.symbol, Number(item.min_qty));
-    }
-  } catch (e) {
-    log(`instruments refresh failed (${e.message}); using verified minimums`);
-  }
-
-  const flattening = FLATTEN || now >= PARAMS.flattenFrom;
-  const grossCap = now < PARAMS.earlyUntil ? PARAMS.grossCapEarly : PARAMS.grossCap;
-
-  // Target weights.
-  const targets = new Map(UNIVERSE.map((u) => [u.symbol, 0]));
   const signals = new Map();
+  for (const symbol of SYMBOLS) {
+    signals.set(symbol, scoreSymbol(await fetchCandles(symbol)));
+  }
+
+  // Raw targets from positive scores only: long/flat, never short.
+  const targets = new Map();
+  for (const symbol of SYMBOLS) {
+    const s = signals.get(symbol);
+    const cap = symbolCap(s.dailyVol);
+    const strength = clamp(s.score / 0.3, 0, 1);
+    targets.set(symbol, flattening ? 0 : cap * strength);
+  }
+
+  // Participation floor: the strongest symbol keeps at least 2% so the bot
+  // stays in the race, unless even the best score is deeply negative.
   if (!flattening) {
-    for (const { symbol } of UNIVERSE) {
-      const sig = signal(await candles(symbol));
-      signals.set(symbol, sig);
-      const volScale = clamp(0.02 / Math.max(sig.dailyVol, 0.004), 0.4, 1);
-      let weight = 0;
-      if (sig.score > PARAMS.entryScore) {
-        const strength = clamp((sig.score - PARAMS.entryScore) / (PARAMS.fullScore - PARAMS.entryScore), 0, 1);
-        weight = PARAMS.perSymbolCap * strength * volScale;
-      }
-      targets.set(symbol, weight);
-      log(`  ${symbol} px=${sig.price} score=${sig.score.toFixed(3)} trend=${(sig.trend * 100).toFixed(3)}% ` +
-          `ret4h=${(sig.ret4h * 100).toFixed(2)}% ret1h=${(sig.ret1h * 100).toFixed(2)}% ` +
-          `dailyVol=${(sig.dailyVol * 100).toFixed(2)}% target=${(weight * 100).toFixed(2)}%`);
+    const strongest = SYMBOLS.reduce((a, b) =>
+      signals.get(a).score >= signals.get(b).score ? a : b,
+    );
+    if (signals.get(strongest).score > FLOOR_SCORE_MIN) {
+      const cap = symbolCap(signals.get(strongest).dailyVol);
+      targets.set(strongest, Math.max(targets.get(strongest), Math.min(PARTICIPATION_FLOOR, cap)));
     }
-    // Participation floor: strongest symbol holds a starter position unless
-    // the tape is clearly falling. Keeps fills accumulating toward the
-    // >=10 gate at a size gamma=10 barely notices.
-    const strongest = [...signals.entries()].sort((a, b) => b[1].score - a[1].score)[0];
-    if (strongest && strongest[1].score > PARAMS.participationMinScore) {
-      const floor = Math.min(PARAMS.participationWeight, grossCap);
-      if (targets.get(strongest[0]) < floor) {
-        targets.set(strongest[0], floor);
-        log(`  participation floor ${strongest[0]} -> ${(floor * 100).toFixed(2)}%`);
-      }
-    }
-    // Gross cap, scaled proportionally.
-    const gross = [...targets.values()].reduce((a, b) => a + b, 0);
-    if (gross > grossCap) {
-      for (const [symbol, w] of targets) targets.set(symbol, (w * grossCap) / gross);
-      log(`  gross ${(gross * 100).toFixed(2)}% scaled to cap ${(grossCap * 100).toFixed(0)}%`);
-    }
-  } else {
-    log(FLATTEN ? "flattening all positions" : "past flatten-from time; closing all positions");
   }
 
-  // Per-position risk overrides beat the signal.
-  for (const [symbol, p] of positions) {
-    const qty = Number(p.qty);
-    const avgCost = Number(p.avg_cost);
-    const mark = Number(p.mark_price ?? signals.get(symbol)?.price ?? 0);
-    if (qty > 0 && avgCost > 0 && mark > 0) {
-      const gain = mark / avgCost - 1;
-      if (gain <= PARAMS.stopLoss) {
-        targets.set(symbol, 0);
-        log(`  STOP ${symbol} gain=${(gain * 100).toFixed(2)}% -> exit`);
-      } else if (gain >= PARAMS.takeProfitTrim && !flattening) {
-        const currentWeight = (qty * mark) / equity;
-        targets.set(symbol, Math.min(targets.get(symbol) ?? 0, currentWeight / 2));
-        log(`  TRIM ${symbol} gain=${(gain * 100).toFixed(2)}% -> half`);
+  // Gross cap: scale every target down proportionally when over budget.
+  const gross = [...targets.values()].reduce((a, b) => a + b, 0);
+  if (gross > grossCap && gross > 0) {
+    const scale = grossCap / gross;
+    for (const symbol of SYMBOLS) targets.set(symbol, targets.get(symbol) * scale);
+  }
+
+  // Risk overlays against live positions: hard stop, profit trim, flatten.
+  const fullExit = new Set();
+  for (const symbol of SYMBOLS) {
+    const position = held.get(symbol);
+    if (!position) continue;
+    const s = signals.get(symbol);
+    const avgCost = num(position.avg_cost);
+    const currentWeight = equity > 0 ? num(position.market_value) / equity : 0;
+    if (flattening) {
+      targets.set(symbol, 0);
+      fullExit.add(symbol);
+    } else if (avgCost > 0 && s.px <= avgCost * (1 + STOP_PCT)) {
+      log(`  stop ${symbol}: px=${s.px} avg=${avgCost} (${pct(s.px / avgCost - 1)})`);
+      targets.set(symbol, 0);
+      fullExit.add(symbol);
+    } else if (avgCost > 0 && s.px >= avgCost * (1 + TRIM_PCT)) {
+      const trimmed = currentWeight / 2;
+      if (targets.get(symbol) > trimmed) {
+        log(`  trim ${symbol}: px=${s.px} avg=${avgCost} (${pct(s.px / avgCost - 1)}), target halved`);
+        targets.set(symbol, trimmed);
       }
     }
   }
 
-  // Translate targets into at most maxOrdersPerTick market orders, largest
-  // delta first. Deltas under the rebalance floor are left alone: churn
-  // pays spread and fees for no MPPM.
-  const floorUsd = Math.max(PARAMS.rebalanceFloorUsd, PARAMS.rebalanceFloorFrac * equity);
-  const intents = [];
-  for (const { symbol } of UNIVERSE) {
-    const p = positions.get(symbol);
-    const heldQty = p ? Number(p.qty) : 0;
-    const price = signals.get(symbol)?.price ?? Number(p?.mark_price ?? 0);
-    if (!price) { log(`  ${symbol}: no price, skipping`); continue; }
-    const targetQty = flattening ? 0 : ((targets.get(symbol) ?? 0) * equity) / price;
-    const deltaQty = targetQty - heldQty;
-    const deltaUsd = Math.abs(deltaQty) * price;
-    const closing = targetQty === 0 && heldQty !== 0;
-    if (!closing && deltaUsd < floorUsd) continue;
-    if (Math.abs(deltaQty) < (minQty.get(symbol) ?? 0)) continue;
-    intents.push({ symbol, side: deltaQty > 0 ? "buy" : "sell", qty: Math.abs(deltaQty), deltaUsd });
+  for (const symbol of SYMBOLS) {
+    const s = signals.get(symbol);
+    log(
+      `  ${symbol} px=${s.px} score=${s.score.toFixed(3)} gap=${pct(s.gap)}` +
+        ` ret4h=${pct(s.ret4h)} ret1h=${pct(s.ret1h)} dailyVol=${pct(s.dailyVol)}` +
+        ` target=${pct(targets.get(symbol))} (${money(targets.get(symbol) * equity)})`,
+    );
   }
-  // Any crypto position outside the universe is closed when flattening.
-  if (flattening) {
-    for (const [symbol, p] of positions) {
-      if (!targets.has(symbol) && Number(p.qty) !== 0) {
-        intents.push({ symbol, side: Number(p.qty) > 0 ? "sell" : "buy", qty: Math.abs(Number(p.qty)), deltaUsd: Infinity });
-      }
-    }
-  }
-  intents.sort((a, b) => b.deltaUsd - a.deltaUsd);
 
-  let placed = 0;
-  for (const intent of intents.slice(0, PARAMS.maxOrdersPerTick)) {
-    // Venue volume_cap: one order may not exceed 10% of the venue's
-    // 1-minute volume in that symbol, which is far below Coinbase volume
-    // for these sizes. On that refusal, halve the quantity and retry with
-    // a fresh tag, up to 14 times, down to the venue minimum; the
-    // remainder is picked up by later ticks as the target delta persists.
-    let qty = intent.qty;
-    for (let attempt = 0; attempt <= 14; attempt++) {
-      try {
-        await placeOrder(counter++, intent.symbol, intent.side, qty);
-        placed++;
-        if (attempt > 0) log(`  volume_cap slice accepted at qty=${fmtQty(qty)} after ${attempt} halving(s)`);
-        break;
-      } catch (e) {
-        const capped = /volume_cap/i.test(e.message);
-        const halved = qty / 2;
-        if (!capped || attempt === 14 || halved < (minQty.get(intent.symbol) ?? 0)) {
-          log(`order failed ${intent.side} ${intent.symbol}: ${e.message}`);
-          break;
-        }
-        log(`  volume_cap refusal ${intent.side} ${intent.symbol} qty=${fmtQty(qty)}; halving to ${fmtQty(halved)}`);
-        qty = halved;
-      }
+  // Turn target weights into orders, largest dollar delta first.
+  const rebalanceFloor = Math.max(350, 0.005 * equity);
+  const planned = [];
+  for (const symbol of SYMBOLS) {
+    const s = signals.get(symbol);
+    const position = held.get(symbol);
+    const currentUsd = position ? num(position.market_value) : 0;
+    const targetUsd = targets.get(symbol) * equity;
+    const deltaUsd = targetUsd - currentUsd;
+    if (Math.abs(deltaUsd) < rebalanceFloor && !fullExit.has(symbol)) continue;
+    if (Math.abs(deltaUsd) < 1) continue;
+    const side = deltaUsd > 0 ? "buy" : "sell";
+    let qty = Math.abs(deltaUsd) / s.px;
+    if (side === "sell" && position) {
+      // A full exit sells the exact held quantity; delta/px would leave dust
+      // behind whenever the signal price differs from the venue mark.
+      qty = fullExit.has(symbol) ? num(position.qty) : Math.min(qty, num(position.qty));
     }
+    if (!(qty > 0)) continue;
+    planned.push({ symbol, side, qty, deltaUsd });
   }
-  log(`tick done: ${placed} order(s) ${DRY_RUN ? "intended" : "placed"}, ${intents.length} intent(s)`);
+  planned.sort((a, b) => Math.abs(b.deltaUsd) - Math.abs(a.deltaUsd));
+
+  const tagState = { next: nextTagNumber(orders) };
+  let placedCount = 0;
+  for (const order of planned.slice(0, MAX_ORDERS_PER_TICK)) {
+    log(
+      `  plan ${order.side} ${order.symbol} qty=${formatQty(order.qty)}` +
+        ` delta=${money(order.deltaUsd)}`,
+    );
+    await placeOrder({ ...order, tagState });
+    placedCount++;
+  }
+  log(`tick done: ${placedCount} order(s) ${DRY_RUN ? "simulated" : "placed"}`);
+  return placedCount;
 }
 
-for (;;) {
-  try {
+async function main() {
+  log(
+    `meridian-crypto-trend start base=${API_BASE} commit8=${COMMIT8}` +
+      ` once=${ONCE} flatten=${FORCE_FLATTEN} dry=${DRY_RUN}`,
+  );
+  if (ONCE) {
     await tick();
-  } catch (e) {
-    log(`tick error: ${e.message}`);
-    if (ONCE) process.exit(1);
+    return;
   }
-  if (ONCE) break;
-  await new Promise((r) => setTimeout(r, TICK_MS));
+  for (;;) {
+    try {
+      await tick();
+    } catch (err) {
+      console.error(`[${stamp()}] tick failed: ${err.message}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, TICK_MS));
+  }
 }
+
+main().catch((err) => {
+  console.error(`[${stamp()}] fatal: ${err.stack || err.message}`);
+  process.exit(1);
+});
